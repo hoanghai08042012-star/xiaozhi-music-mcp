@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import logging
+import httpx
 from aiohttp import web
 import yt_dlp
 import websockets
@@ -11,7 +12,47 @@ logger = logging.getLogger("xiaozhi-music-mcp")
 
 MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
 
-def search_and_get_audio(query: str):
+# Dùng Piped API công cộng (lấy luồng âm thanh gốc từ YouTube Music mà không bị chặn IP Render)
+PIPED_INSTANCES = [
+    "https://kavin.rocks",
+    "https://tokhmi.xyz",
+    "https://moomoo.me",
+    "https://projectsegfau.lt"
+]
+
+async def search_piped_audio(query: str):
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for instance in PIPED_INSTANCES:
+            try:
+                res = await client.get(f"{instance}/search", params={"q": query, "filter": "music_songs"})
+                if res.status_code != 200:
+                    continue
+                items = res.json().get("items", [])
+                if not items:
+                    continue
+                
+                video_url = items[0].get("url", "")
+                if "/watch?v=" not in video_url:
+                    continue
+                video_id = video_url.split("v=")[1].split("&")[0]
+                title = items[0].get("title", query)
+                artist = items[0].get("uploaderName", "Music")
+
+                stream_res = await client.get(f"{instance}/streams/{video_id}")
+                if stream_res.status_code != 200:
+                    continue
+                audio_streams = stream_res.json().get("audioStreams", [])
+                # Ưu tiên định dạng m4a/mp4 chuẩn cho ESP32-S3
+                for stream in audio_streams:
+                    if "mp4" in stream.get("mimeType", "") or "m4a" in stream.get("format", "").lower():
+                        return {"title": title, "artist": artist, "url": stream.get("url")}
+                if audio_streams:
+                    return {"title": title, "artist": artist, "url": audio_streams[0].get("url")}
+            except Exception as e:
+                logger.warning(f"Bỏ qua node {instance}: {e}")
+    return None
+
+def search_soundcloud_fallback(query: str):
     ydl_opts = {
         'format': 'bestaudio[ext=mp3]/bestaudio/best',
         'noplaylist': True,
@@ -30,19 +71,19 @@ def search_and_get_audio(query: str):
                     "url": track.get("url", "")
                 }
     except Exception as e:
-        logger.error(f"Lỗi tìm nhạc: {e}")
+        logger.error(f"Lỗi SoundCloud: {e}")
     return None
 
 TOOLS = [
     {
         "name": "music_play",
-        "description": "Tìm kiếm và phát bài hát theo tên bài hát hoặc tên ca sĩ",
+        "description": "Tìm kiếm và phát bài hát bản gốc theo tên bài hát và tên ca sĩ",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "song": {
                     "type": "string",
-                    "description": "Tên bài hát hoặc tên ca sĩ cần nghe"
+                    "description": "Tên bài hát và tên ca sĩ cần nghe"
                 }
             },
             "required": ["song"]
@@ -66,7 +107,7 @@ async def handle_message(ws, message_str):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "1.0.0"}
+                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "2.0.0"}
             }
         }
         await ws.send(json.dumps(response))
@@ -86,9 +127,15 @@ async def handle_message(ws, message_str):
 
         if tool_name == "music_play":
             song_name = args.get("song", "")
-            logger.info(f"Đang tìm bài trên SoundCloud: {song_name}")
-            loop = asyncio.get_event_loop()
-            song_data = await loop.run_in_executor(None, search_and_get_audio, song_name)
+            logger.info(f"Đang tìm bản gốc: {song_name}")
+            
+            # Ưu tiên tìm trên YouTube Music (qua Piped) để có bản gốc tiếng Việt
+            song_data = await search_piped_audio(song_name)
+            
+            # Nếu không có thì tự động chuyển sang SoundCloud
+            if not song_data or not song_data.get("url"):
+                loop = asyncio.get_event_loop()
+                song_data = await loop.run_in_executor(None, search_soundcloud_fallback, song_name)
 
             if song_data and song_data["url"]:
                 text_result = (
