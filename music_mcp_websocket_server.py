@@ -12,12 +12,11 @@ logger = logging.getLogger("xiaozhi-music-mcp")
 
 MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
 
-# Dùng Piped API công cộng (lấy luồng âm thanh gốc từ YouTube Music mà không bị chặn IP Render)
+# Các máy chủ API Piped thật đang hoạt động
 PIPED_INSTANCES = [
     "https://kavin.rocks",
-    "https://tokhmi.xyz",
-    "https://moomoo.me",
-    "https://projectsegfau.lt"
+    "https://adminforge.de",
+    "https://private.coffee"
 ]
 
 async def search_piped_audio(query: str):
@@ -42,7 +41,6 @@ async def search_piped_audio(query: str):
                 if stream_res.status_code != 200:
                     continue
                 audio_streams = stream_res.json().get("audioStreams", [])
-                # Ưu tiên định dạng m4a/mp4 chuẩn cho ESP32-S3
                 for stream in audio_streams:
                     if "mp4" in stream.get("mimeType", "") or "m4a" in stream.get("format", "").lower():
                         return {"title": title, "artist": artist, "url": stream.get("url")}
@@ -53,22 +51,32 @@ async def search_piped_audio(query: str):
     return None
 
 def search_soundcloud_fallback(query: str):
+    # Tìm 5 kết quả đầu trên SoundCloud để lọc tránh bản cover tiếng Trung
     ydl_opts = {
         'format': 'bestaudio[ext=mp3]/bestaudio/best',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'default_search': 'scsearch1',
+        'default_search': 'scsearch5',
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(query, download=False)
-            if 'entries' in info and len(info['entries']) > 0:
-                track = info['entries'][0]
+            info = ydl.extract_info(f"{query} official", download=False)
+            entries = info.get('entries', [])
+            for track in entries:
+                url = track.get("url", "")
+                # Bỏ qua các bản chỉ cho nghe thử 30 giây (preview)
+                if url and "preview" not in url:
+                    return {
+                        "title": track.get("title", query),
+                        "artist": track.get("uploader", "SoundCloud"),
+                        "url": url
+                    }
+            if entries and entries[0].get("url"):
                 return {
-                    "title": track.get("title", query),
-                    "artist": track.get("uploader", "SoundCloud"),
-                    "url": track.get("url", "")
+                    "title": entries[0].get("title", query),
+                    "artist": entries[0].get("uploader", "SoundCloud"),
+                    "url": entries[0].get("url")
                 }
     except Exception as e:
         logger.error(f"Lỗi SoundCloud: {e}")
@@ -107,7 +115,7 @@ async def handle_message(ws, message_str):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "2.0.0"}
+                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "2.1.0"}
             }
         }
         await ws.send(json.dumps(response))
@@ -129,10 +137,8 @@ async def handle_message(ws, message_str):
             song_name = args.get("song", "")
             logger.info(f"Đang tìm bản gốc: {song_name}")
             
-            # Ưu tiên tìm trên YouTube Music (qua Piped) để có bản gốc tiếng Việt
             song_data = await search_piped_audio(song_name)
             
-            # Nếu không có thì tự động chuyển sang SoundCloud
             if not song_data or not song_data.get("url"):
                 loop = asyncio.get_event_loop()
                 song_data = await loop.run_in_executor(None, search_soundcloud_fallback, song_name)
