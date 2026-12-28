@@ -12,49 +12,45 @@ logger = logging.getLogger("xiaozhi-music-mcp")
 
 MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
 
-# Ký tự tiếng Trung để lọc bỏ tuyệt đối các bản cover tiếng Hoa
 CHINESE_CHAR_PATTERN = re.compile(r'[\u4e00-\u9fff]')
 
 def search_vietnam_audio(query: str):
-    """Tìm kiếm 10 kết quả và lọc đúng bản tiếng Việt gốc (loại bỏ tiếng Trung và bản 30s)"""
+    """Chỉ lấy link file âm thanh trực tiếp (.mp3/.m4a) tương thích 100% với ESP32-S3"""
     ydl_opts = {
-        'format': 'bestaudio[ext=mp3]/bestaudio/best',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'default_search': 'scsearch10',
+        'default_search': 'scsearch15',
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            # Thêm từ khóa tiếng Việt để ưu tiên kết quả V-Pop
-            search_query = f"{query} Sơn Tùng" if "nơi này có anh" in query.lower() else query
-            info = ydl.extract_info(search_query, download=False)
+            info = ydl.extract_info(query, download=False)
             entries = info.get('entries', [])
             
-            valid_tracks = []
             for track in entries:
                 title = track.get("title", "")
                 uploader = track.get("uploader", "")
-                url = track.get("url", "")
                 duration = track.get("duration", 0)
 
-                if not url or "preview" in url:
-                    continue
-                # Bỏ qua nếu tiêu đề hoặc tên kênh có chữ Trung Quốc
+                # Bỏ qua tiếng Trung và các đoạn ngắn dưới 60s
                 if CHINESE_CHAR_PATTERN.search(title) or CHINESE_CHAR_PATTERN.search(uploader):
                     continue
-                # Bỏ qua các đoạn cắt ngắn dưới 60 giây
                 if duration and duration < 60:
                     continue
 
-                valid_tracks.append({
-                    "title": title,
-                    "artist": uploader,
-                    "url": url
-                })
-
-            if valid_tracks:
-                return valid_tracks[0]
+                # Quét danh sách định dạng của bài hát, chỉ chọn link tải thẳng (không dùng m3u8)
+                formats = track.get("formats", [])
+                for f in formats:
+                    f_url = f.get("url", "")
+                    protocol = f.get("protocol", "")
+                    ext = f.get("ext", "")
+                    if f_url and protocol in ("http", "https") and "m3u8" not in f_url and "preview" not in f_url:
+                        if ext in ("mp3", "m4a", "ogg", "wav"):
+                            return {
+                                "title": title,
+                                "artist": uploader,
+                                "url": f_url
+                            }
     except Exception as e:
         logger.error(f"Lỗi tìm nhạc: {e}")
     return None
@@ -62,7 +58,7 @@ def search_vietnam_audio(query: str):
 TOOLS = [
     {
         "name": "music_play",
-        "description": "Tìm kiếm và phát bài hát nhạc Việt bản gốc theo tên bài hát và ca sĩ",
+        "description": "Tìm kiếm và phát bài hát nhạc Việt tương thích với loa ESP32",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -92,7 +88,7 @@ async def handle_message(ws, message_str):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "3.1.0"}
+                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "3.2.0"}
             }
         }
         await ws.send(json.dumps(response))
@@ -112,7 +108,7 @@ async def handle_message(ws, message_str):
 
         if tool_name == "music_play":
             song_name = args.get("song", "")
-            logger.info(f"Đang tìm nhạc Việt chuẩn: {song_name}")
+            logger.info(f"Đang tìm file MP3 trực tiếp cho bài: {song_name}")
             
             loop = asyncio.get_event_loop()
             song_data = await loop.run_in_executor(None, search_vietnam_audio, song_name)
@@ -126,7 +122,7 @@ async def handle_message(ws, message_str):
                     f"  artist={song_data['artist']}"
                 )
             else:
-                text_result = f"Không tìm thấy bài hát {song_name}."
+                text_result = f"Không tìm thấy bản phát trực tiếp cho bài {song_name}."
 
             response = {
                 "jsonrpc": "2.0",
