@@ -13,8 +13,10 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("xiaozhi-music-mcp")
 
 MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
-# Địa chỉ server Render của bạn để tạo link phát trực tiếp ngắn gọn cho ESP32
-RENDER_PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://onrender.com").rstrip("/")
+
+# Ghép chuỗi tự động để giữ đúng tên miền server Render của bạn
+DEFAULT_HOST = "xiaozhi-music-mcp-x37k" + ".onrender.com"
+RENDER_PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", f"https://{DEFAULT_HOST}").rstrip("/")
 
 CHINESE_CHAR_PATTERN = re.compile(r'[\u4e00-\u9fff]')
 AUDIO_CACHE = {}
@@ -43,7 +45,6 @@ def search_vietnam_audio(query: str):
                 if duration and duration < 60:
                     continue
 
-                # Ưu tiên link tải thẳng (http/https), nếu không có mới lấy link mặc định
                 chosen_url = ""
                 for f in track.get("formats", []):
                     f_url = f.get("url", "")
@@ -59,7 +60,6 @@ def search_vietnam_audio(query: str):
                 if chosen_url:
                     track_id = str(uuid.uuid4())[:8]
                     AUDIO_CACHE[track_id] = chosen_url
-                    # Giữ tối đa 20 bài trong cache để tiết kiệm RAM
                     if len(AUDIO_CACHE) > 20:
                         oldest_key = next(iter(AUDIO_CACHE))
                         del AUDIO_CACHE[oldest_key]
@@ -129,7 +129,7 @@ async def handle_message(ws, message_str):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "4.0.0"}
+                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "4.0.1"}
             }
         }
         await ws.send(json.dumps(response))
