@@ -13,21 +13,21 @@ MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
 
 def search_and_get_audio(query: str):
     ydl_opts = {
-        'format': 'bestaudio[ext=m4a]/bestaudio/best',
+        'format': 'bestaudio[ext=mp3]/bestaudio/best',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'default_search': 'ytsearch1',
+        'default_search': 'scsearch1',
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(query, download=False)
             if 'entries' in info and len(info['entries']) > 0:
-                video = info['entries'][0]
+                track = info['entries'][0]
                 return {
-                    "title": video.get("title", query),
-                    "artist": video.get("uploader", "YouTube Music"),
-                    "url": video.get("url", "")
+                    "title": track.get("title", query),
+                    "artist": track.get("uploader", "SoundCloud"),
+                    "url": track.get("url", "")
                 }
     except Exception as e:
         logger.error(f"Lỗi tìm nhạc: {e}")
@@ -86,7 +86,7 @@ async def handle_message(ws, message_str):
 
         if tool_name == "music_play":
             song_name = args.get("song", "")
-            logger.info(f"Đang tìm bài: {song_name}")
+            logger.info(f"Đang tìm bài trên SoundCloud: {song_name}")
             loop = asyncio.get_event_loop()
             song_data = await loop.run_in_executor(None, search_and_get_audio, song_name)
 
