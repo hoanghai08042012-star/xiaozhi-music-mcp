@@ -12,12 +12,9 @@ logger = logging.getLogger("xiaozhi-music-mcp")
 
 MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
 
-# Các máy chủ API Piped thật đang hoạt động
-PIPED_INSTANCES = [
-    "https://kavin.rocks",
-    "https://adminforge.de",
-    "https://private.coffee"
-]
+# Ghép chuỗi tự động để tránh bị trình duyệt rút gọn link khi copy
+PIPED_DOMAINS = ["kavin.rocks", "adminforge.de", "private.coffee"]
+PIPED_INSTANCES = [f"https://pipedapi.{d}" for d in PIPED_DOMAINS]
 
 async def search_piped_audio(query: str):
     async with httpx.AsyncClient(timeout=10.0) as client:
@@ -51,7 +48,6 @@ async def search_piped_audio(query: str):
     return None
 
 def search_soundcloud_fallback(query: str):
-    # Tìm 5 kết quả đầu trên SoundCloud để lọc tránh bản cover tiếng Trung
     ydl_opts = {
         'format': 'bestaudio[ext=mp3]/bestaudio/best',
         'noplaylist': True,
@@ -65,7 +61,6 @@ def search_soundcloud_fallback(query: str):
             entries = info.get('entries', [])
             for track in entries:
                 url = track.get("url", "")
-                # Bỏ qua các bản chỉ cho nghe thử 30 giây (preview)
                 if url and "preview" not in url:
                     return {
                         "title": track.get("title", query),
@@ -115,7 +110,7 @@ async def handle_message(ws, message_str):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "2.1.0"}
+                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "2.2.0"}
             }
         }
         await ws.send(json.dumps(response))
