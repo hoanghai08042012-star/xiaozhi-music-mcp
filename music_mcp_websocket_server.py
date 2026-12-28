@@ -2,9 +2,9 @@ import asyncio
 import json
 import os
 import logging
+import re
 import httpx
 from aiohttp import web
-import yt_dlp
 import websockets
 
 logging.basicConfig(level=logging.INFO)
@@ -12,75 +12,50 @@ logger = logging.getLogger("xiaozhi-music-mcp")
 
 MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
 
-# Ghép chuỗi tự động để tránh bị trình duyệt rút gọn link khi copy
-PIPED_DOMAINS = ["kavin.rocks", "adminforge.de", "private.coffee"]
-PIPED_INSTANCES = [f"https://pipedapi.{d}" for d in PIPED_DOMAINS]
-
-async def search_piped_audio(query: str):
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        for instance in PIPED_INSTANCES:
-            try:
-                res = await client.get(f"{instance}/search", params={"q": query, "filter": "music_songs"})
-                if res.status_code != 200:
-                    continue
-                items = res.json().get("items", [])
-                if not items:
-                    continue
-                
-                video_url = items[0].get("url", "")
-                if "/watch?v=" not in video_url:
-                    continue
-                video_id = video_url.split("v=")[1].split("&")[0]
-                title = items[0].get("title", query)
-                artist = items[0].get("uploaderName", "Music")
-
-                stream_res = await client.get(f"{instance}/streams/{video_id}")
-                if stream_res.status_code != 200:
-                    continue
-                audio_streams = stream_res.json().get("audioStreams", [])
-                for stream in audio_streams:
-                    if "mp4" in stream.get("mimeType", "") or "m4a" in stream.get("format", "").lower():
-                        return {"title": title, "artist": artist, "url": stream.get("url")}
-                if audio_streams:
-                    return {"title": title, "artist": artist, "url": audio_streams[0].get("url")}
-            except Exception as e:
-                logger.warning(f"Bỏ qua node {instance}: {e}")
-    return None
-
-def search_soundcloud_fallback(query: str):
-    ydl_opts = {
-        'format': 'bestaudio[ext=mp3]/bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'default_search': 'scsearch5',
+async def search_vietnam_music(query: str):
+    """Tìm kiếm và lấy link MP3 trực tiếp từ Nhaccuatui (kho nhạc Việt bản gốc)"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://nhaccuatui.com"
     }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"{query} official", download=False)
-            entries = info.get('entries', [])
-            for track in entries:
-                url = track.get("url", "")
-                if url and "preview" not in url:
-                    return {
-                        "title": track.get("title", query),
-                        "artist": track.get("uploader", "SoundCloud"),
-                        "url": url
-                    }
-            if entries and entries[0].get("url"):
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
+        try:
+            # 1. Tìm kiếm bài hát trên Nhaccuatui
+            search_url = "https://nhaccuatui.com"
+            res = await client.get(search_url, params={"q": query})
+            
+            # Lấy link trang chi tiết bài hát đầu tiên
+            match = re.search(r'href="(https://www\.nhaccuatui\.com/bai-hat/[^"]+\.html)"', res.text)
+            if not match:
+                return None
+            song_page_url = match.group(1)
+
+            # 2. Lấy XML chứa link MP3 trực tiếp từ trang bài hát
+            page_res = await client.get(song_page_url)
+            xml_match = re.search(r'player\.peConfig\.xmlURL\s*=\s*"([^"]+)"', page_res.text)
+            if not xml_match:
+                return None
+            xml_url = xml_match.group(1)
+
+            xml_res = await client.get(xml_url)
+            mp3_match = re.search(r'<location><!\[CDATA\[(https?://[^\]]+\.mp3[^\]]*)\]\]></location>', xml_res.text)
+            title_match = re.search(r'<title><!\[CDATA\[([^\]]+)\]\]></title>', xml_res.text)
+            creator_match = re.search(r'<creator><!\[CDATA\[([^\]]+)\]\]></creator>', xml_res.text)
+
+            if mp3_match:
                 return {
-                    "title": entries[0].get("title", query),
-                    "artist": entries[0].get("uploader", "SoundCloud"),
-                    "url": entries[0].get("url")
+                    "title": title_match.group(1) if title_match else query,
+                    "artist": creator_match.group(1) if creator_match else "V-Pop",
+                    "url": mp3_match.group(1)
                 }
-    except Exception as e:
-        logger.error(f"Lỗi SoundCloud: {e}")
+        except Exception as e:
+            logger.error(f"Lỗi tìm nhạc Việt: {e}")
     return None
 
 TOOLS = [
     {
         "name": "music_play",
-        "description": "Tìm kiếm và phát bài hát bản gốc theo tên bài hát và tên ca sĩ",
+        "description": "Tìm kiếm và phát bài hát nhạc Việt bản gốc theo tên bài hát và ca sĩ",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -110,7 +85,7 @@ async def handle_message(ws, message_str):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "2.2.0"}
+                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "3.0.0"}
             }
         }
         await ws.send(json.dumps(response))
@@ -130,13 +105,9 @@ async def handle_message(ws, message_str):
 
         if tool_name == "music_play":
             song_name = args.get("song", "")
-            logger.info(f"Đang tìm bản gốc: {song_name}")
+            logger.info(f"Đang tìm nhạc Việt gốc: {song_name}")
             
-            song_data = await search_piped_audio(song_name)
-            
-            if not song_data or not song_data.get("url"):
-                loop = asyncio.get_event_loop()
-                song_data = await loop.run_in_executor(None, search_soundcloud_fallback, song_name)
+            song_data = await search_vietnam_music(song_name)
 
             if song_data and song_data["url"]:
                 text_result = (
