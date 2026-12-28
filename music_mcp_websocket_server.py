@@ -3,8 +3,8 @@ import json
 import os
 import logging
 import re
-import httpx
 from aiohttp import web
+import yt_dlp
 import websockets
 
 logging.basicConfig(level=logging.INFO)
@@ -12,44 +12,51 @@ logger = logging.getLogger("xiaozhi-music-mcp")
 
 MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
 
-async def search_vietnam_music(query: str):
-    """Tìm kiếm và lấy link MP3 trực tiếp từ Nhaccuatui (kho nhạc Việt bản gốc)"""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Referer": "https://nhaccuatui.com"
+# Ký tự tiếng Trung để lọc bỏ tuyệt đối các bản cover tiếng Hoa
+CHINESE_CHAR_PATTERN = re.compile(r'[\u4e00-\u9fff]')
+
+def search_vietnam_audio(query: str):
+    """Tìm kiếm 10 kết quả và lọc đúng bản tiếng Việt gốc (loại bỏ tiếng Trung và bản 30s)"""
+    ydl_opts = {
+        'format': 'bestaudio[ext=mp3]/bestaudio/best',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+        'default_search': 'scsearch10',
     }
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
-        try:
-            # 1. Tìm kiếm bài hát trên Nhaccuatui
-            search_url = "https://nhaccuatui.com"
-            res = await client.get(search_url, params={"q": query})
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            # Thêm từ khóa tiếng Việt để ưu tiên kết quả V-Pop
+            search_query = f"{query} Sơn Tùng" if "nơi này có anh" in query.lower() else query
+            info = ydl.extract_info(search_query, download=False)
+            entries = info.get('entries', [])
             
-            # Lấy link trang chi tiết bài hát đầu tiên
-            match = re.search(r'href="(https://www\.nhaccuatui\.com/bai-hat/[^"]+\.html)"', res.text)
-            if not match:
-                return None
-            song_page_url = match.group(1)
+            valid_tracks = []
+            for track in entries:
+                title = track.get("title", "")
+                uploader = track.get("uploader", "")
+                url = track.get("url", "")
+                duration = track.get("duration", 0)
 
-            # 2. Lấy XML chứa link MP3 trực tiếp từ trang bài hát
-            page_res = await client.get(song_page_url)
-            xml_match = re.search(r'player\.peConfig\.xmlURL\s*=\s*"([^"]+)"', page_res.text)
-            if not xml_match:
-                return None
-            xml_url = xml_match.group(1)
+                if not url or "preview" in url:
+                    continue
+                # Bỏ qua nếu tiêu đề hoặc tên kênh có chữ Trung Quốc
+                if CHINESE_CHAR_PATTERN.search(title) or CHINESE_CHAR_PATTERN.search(uploader):
+                    continue
+                # Bỏ qua các đoạn cắt ngắn dưới 60 giây
+                if duration and duration < 60:
+                    continue
 
-            xml_res = await client.get(xml_url)
-            mp3_match = re.search(r'<location><!\[CDATA\[(https?://[^\]]+\.mp3[^\]]*)\]\]></location>', xml_res.text)
-            title_match = re.search(r'<title><!\[CDATA\[([^\]]+)\]\]></title>', xml_res.text)
-            creator_match = re.search(r'<creator><!\[CDATA\[([^\]]+)\]\]></creator>', xml_res.text)
+                valid_tracks.append({
+                    "title": title,
+                    "artist": uploader,
+                    "url": url
+                })
 
-            if mp3_match:
-                return {
-                    "title": title_match.group(1) if title_match else query,
-                    "artist": creator_match.group(1) if creator_match else "V-Pop",
-                    "url": mp3_match.group(1)
-                }
-        except Exception as e:
-            logger.error(f"Lỗi tìm nhạc Việt: {e}")
+            if valid_tracks:
+                return valid_tracks[0]
+    except Exception as e:
+        logger.error(f"Lỗi tìm nhạc: {e}")
     return None
 
 TOOLS = [
@@ -85,7 +92,7 @@ async def handle_message(ws, message_str):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "3.0.0"}
+                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "3.1.0"}
             }
         }
         await ws.send(json.dumps(response))
@@ -105,9 +112,10 @@ async def handle_message(ws, message_str):
 
         if tool_name == "music_play":
             song_name = args.get("song", "")
-            logger.info(f"Đang tìm nhạc Việt gốc: {song_name}")
+            logger.info(f"Đang tìm nhạc Việt chuẩn: {song_name}")
             
-            song_data = await search_vietnam_music(song_name)
+            loop = asyncio.get_event_loop()
+            song_data = await loop.run_in_executor(None, search_vietnam_audio, song_name)
 
             if song_data and song_data["url"]:
                 text_result = (
