@@ -3,6 +3,8 @@ import json
 import os
 import logging
 import re
+import uuid
+import httpx
 from aiohttp import web
 import yt_dlp
 import websockets
@@ -11,12 +13,16 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("xiaozhi-music-mcp")
 
 MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
+# Địa chỉ server Render của bạn để tạo link phát trực tiếp ngắn gọn cho ESP32
+RENDER_PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://onrender.com").rstrip("/")
 
 CHINESE_CHAR_PATTERN = re.compile(r'[\u4e00-\u9fff]')
+AUDIO_CACHE = {}
 
 def search_vietnam_audio(query: str):
-    """Chỉ lấy link file âm thanh trực tiếp (.mp3/.m4a) tương thích 100% với ESP32-S3"""
+    """Tìm bài hát tiếng Việt đầy đủ và lưu URL gốc vào bộ nhớ đệm"""
     ydl_opts = {
+        'format': 'bestaudio[ext=mp3]/bestaudio/best',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
@@ -32,33 +38,68 @@ def search_vietnam_audio(query: str):
                 uploader = track.get("uploader", "")
                 duration = track.get("duration", 0)
 
-                # Bỏ qua tiếng Trung và các đoạn ngắn dưới 60s
                 if CHINESE_CHAR_PATTERN.search(title) or CHINESE_CHAR_PATTERN.search(uploader):
                     continue
                 if duration and duration < 60:
                     continue
 
-                # Quét danh sách định dạng của bài hát, chỉ chọn link tải thẳng (không dùng m3u8)
-                formats = track.get("formats", [])
-                for f in formats:
+                # Ưu tiên link tải thẳng (http/https), nếu không có mới lấy link mặc định
+                chosen_url = ""
+                for f in track.get("formats", []):
                     f_url = f.get("url", "")
-                    protocol = f.get("protocol", "")
-                    ext = f.get("ext", "")
-                    if f_url and protocol in ("http", "https") and "m3u8" not in f_url and "preview" not in f_url:
-                        if ext in ("mp3", "m4a", "ogg", "wav"):
-                            return {
-                                "title": title,
-                                "artist": uploader,
-                                "url": f_url
-                            }
+                    if f_url and f.get("protocol") in ("http", "https") and "m3u8" not in f_url and "preview" not in f_url:
+                        chosen_url = f_url
+                        break
+                
+                if not chosen_url:
+                    default_url = track.get("url", "")
+                    if default_url and "m3u8" not in default_url and "preview" not in default_url:
+                        chosen_url = default_url
+
+                if chosen_url:
+                    track_id = str(uuid.uuid4())[:8]
+                    AUDIO_CACHE[track_id] = chosen_url
+                    # Giữ tối đa 20 bài trong cache để tiết kiệm RAM
+                    if len(AUDIO_CACHE) > 20:
+                        oldest_key = next(iter(AUDIO_CACHE))
+                        del AUDIO_CACHE[oldest_key]
+                    return {
+                        "title": title,
+                        "artist": uploader,
+                        "url": f"{RENDER_PUBLIC_URL}/stream/{track_id}.mp3"
+                    }
     except Exception as e:
         logger.error(f"Lỗi tìm nhạc: {e}")
     return None
 
+async def stream_audio_proxy(request):
+    """Chuyển tiếp luồng âm thanh sạch và đơn giản nhất xuống cho ESP32-S3"""
+    track_id = request.match_info.get("track_id", "").replace(".mp3", "")
+    real_url = AUDIO_CACHE.get(track_id)
+    if not real_url:
+        return web.Response(status=404, text="Audio not found")
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+    response = web.StreamResponse(status=200, reason='OK', headers={'Content-Type': 'audio/mpeg'})
+    await response.prepare(request)
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            async with client.stream("GET", real_url, headers=headers) as r:
+                async for chunk in r.aiter_bytes(chunk_size=16384):
+                    await response.write(chunk)
+    except Exception as e:
+        logger.warning(f"Ngắt luồng phát: {e}")
+    finally:
+        await response.write_eof()
+    return response
+
 TOOLS = [
     {
         "name": "music_play",
-        "description": "Tìm kiếm và phát bài hát nhạc Việt tương thích với loa ESP32",
+        "description": "Tìm kiếm và phát bài hát nhạc Việt qua loa thiết bị",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -88,7 +129,7 @@ async def handle_message(ws, message_str):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "3.2.0"}
+                "serverInfo": {"name": "xiaozhi-vietnam-music", "version": "4.0.0"}
             }
         }
         await ws.send(json.dumps(response))
@@ -108,7 +149,7 @@ async def handle_message(ws, message_str):
 
         if tool_name == "music_play":
             song_name = args.get("song", "")
-            logger.info(f"Đang tìm file MP3 trực tiếp cho bài: {song_name}")
+            logger.info(f"Đang tìm và tạo luồng phát cho bài: {song_name}")
             
             loop = asyncio.get_event_loop()
             song_data = await loop.run_in_executor(None, search_vietnam_audio, song_name)
@@ -122,7 +163,7 @@ async def handle_message(ws, message_str):
                     f"  artist={song_data['artist']}"
                 )
             else:
-                text_result = f"Không tìm thấy bản phát trực tiếp cho bài {song_name}."
+                text_result = f"Không tìm thấy bài hát {song_name}."
 
             response = {
                 "jsonrpc": "2.0",
@@ -155,6 +196,7 @@ async def health_check(request):
 async def main():
     app = web.Application()
     app.router.add_get('/', health_check)
+    app.router.add_get('/stream/{track_id}', stream_audio_proxy)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
